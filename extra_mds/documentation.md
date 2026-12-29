@@ -341,7 +341,149 @@ order is: get the ids from `encode()`, then look up each id's text in
 
 ---
 
-## 10. Next step: constrained decoding (preview)
+## 10. How the model reads the prompt: chat markers and thinking
+
+### 10.1 The chat markers
+
+Qwen was trained on conversations written in the **ChatML** format:
+
+```
+<|im_start|>system
+You choose the one function...<|im_end|>
+<|im_start|>user
+What is the sum of 2 and 3?<|im_end|>
+<|im_start|>assistant
+```
+
+| Marker | Id | Meaning |
+|---|---|---|
+| `<\|im_start\|>` | 151644 | opens a message; the next word (`system`, `user`, `assistant`) says who speaks |
+| `<\|im_end\|>` | 151645 | closes a message; also what the model picks when its reply is finished |
+| `<think>` / `</think>` | 151667 / 151668 | open and close Qwen3's reasoning section |
+
+"im" stands for "input message". Each marker is **one special token**: it
+has no entry in `vocab.json`, and `Vocabulary.text_of()` returns `None` for it.
+
+In `src/prompt/builder.py` they are module-level constants (Python has no
+macros; `UPPER_CASE` means "set once, never changed"):
+
+| Constant | Value | Role |
+|---|---|---|
+| `IM_START` | `"<\|im_start\|>"` | opens each message |
+| `IM_END` | `"<\|im_end\|>"` | closes each message; the decoder must never allow it inside the JSON |
+| `EMPTY_THINK` | `"<think>\n\n</think>\n\n"` | an empty reasoning block, so the model answers directly |
+| `DEFAULT_INSTRUCTIONS` | one sentence | the task description; replaceable via `instructions=` |
+| `_SPECIAL_TOKEN` | a regex matching any `<\|…\|>` marker | rejects questions containing a marker (internal, compiled once) |
+
+Named constants mean a typo fails with a `NameError` and doesn't silently
+produce a broken prompt. The decoder and the tests import the same values.
+
+### 10.2 Two common misunderstandings
+
+**The model does not add the markers; our code does.** The SDK's `encode()`
+encodes exactly the string it's given and adds nothing. The markers are
+there only because `PromptBuilder` writes them. The model **recognises** the
+pattern, because it saw millions of conversations in this format during
+training. Without markers it would simply continue the text, like
+autocomplete.
+
+**"Think mode" is not a separate mode; it's just generated text.** Nothing
+switches on inside the model. After `<|im_start|>assistant\n`, Qwen3's
+highest-scoring next token is `<think>`, because it was trained to reason
+first. Everything up to `</think>` is ordinary token-by-token generation.
+Writing an empty `<think>\n\n</think>\n\n` ourselves tells the model the
+thinking is already over. Instructions can *influence* the thinking like
+any other generated text, but they can't *control* it.
+
+### 10.3 Experiment: what the model writes without constraints
+
+The same question, greedy decoding (highest logit at every step), no
+masking, on CPU:
+
+**A. Prompt ends at `<|im_start|>assistant\n` (thinking allowed):**
+152 tokens in 141 s.
+
+```
+<think>
+Okay, the user is asking for the sum of 2 and 3. Let me check which function to use.
+... so the correct function here is fn_add_numbers. The parameters required are a and b,
+both numbers. The user provided 2 and 3, so I need to extract a=2 and b=3. ...
+</think>
+
+fn_add_numbers(a=2, b=3)<|im_end|>
+```
+
+**B. Prompt ends with the empty think block (our builder):**
+39 tokens in 29 s.
+
+```
+The function that answers the user's request is `fn_add_numbers(a: number, b: number) -> number`.
+The arguments are `a=2` and `b=3`.<|im_end|>
+```
+
+What this shows:
+
+- **The model knows the answer** in both runs (`fn_add_numbers`, `a=2`,
+  `b=3`), so the prompt does its job.
+- **Neither output is valid JSON.** This is why the subject forbids relying
+  on the model's own formatting.
+- **Thinking is expensive.** About 0.8–0.9 s per token on CPU, because the
+  SDK re-runs the model over the whole sequence at every step. Thinking
+  costs about 2 minutes per question, about 25 minutes for all 11 prompts.
+
+### 10.4 Why thinking is not the basis of constrained decoding
+
+| | Thinking | Constrained decoding |
+|---|---|---|
+| Where it happens | in the model's output text | in **our code, on the logits** |
+| How it works | the model writes whatever it chooses | invalid tokens get `-inf` before choosing |
+| Guarantees | nothing | valid JSON that matches the schema |
+| Cost | ~150 extra tokens per question | only the tokens the model must choose |
+
+The constraint never *asks* the model to behave; it makes invalid tokens
+impossible. So thinking is switched off and the two jobs are split:
+
+> **The prompt makes the right answer likely.
+> The constraints make the right shape certain.**
+
+### 10.5 The full sequence with the decoder in charge
+
+```
+<|im_start|>system                                  ┐
+You choose the one function ...                     │
+Available functions:                                │  written by PromptBuilder
+- fn_add_numbers(a: number, b: number) -> number    │  (the model only reads this)
+- ...<|im_end|>                                     │
+<|im_start|>user                                    │
+What is the sum of 2 and 3?<|im_end|>               │
+<|im_start|>assistant                               │
+<think>\n\n</think>\n\n                             ┘
+{"name": "                                          ← forced by the decoder
+fn_add_numbers                                      ← model chooses; only valid names allowed
+", "parameters": {"a":                              ← forced (keys come from the definition)
+ 2                                                  ← model chooses; only number tokens allowed
+, "b":                                              ← forced
+ 3                                                  ← model chooses; only number tokens allowed
+}}                                                  ← forced → stop
+```
+
+The model chooses only about 5–10 tokens per question; everything else is
+fixed text added by the decoder. That makes it fast, and the output is
+always valid JSON.
+
+### 10.6 Practical notes
+
+- **The model cache gets wiped.** `~/.cache` points to
+  `/goinfre/<login>/.cache`, which is cleaned regularly. The next run then
+  downloads the model again (about 1.5 GB).
+- **`HF_HUB_OFFLINE=1`** avoids network checks and the "unauthenticated
+  requests" warning, but only while the model is still cached.
+- **No `HF_TOKEN` is needed:** Qwen3-0.6B is public. Never put a token in
+  the code or the repository.
+
+---
+
+## 11. Next step: constrained decoding (preview)
 
 The `Vocabulary` exists for this step. At each generation step:
 
